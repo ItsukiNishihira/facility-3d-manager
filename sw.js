@@ -1,6 +1,6 @@
 // ホーム画面から起動できるようにするための Service Worker
 // アプリ本体はネット優先（更新をすぐ反映）、CDN のライブラリはキャッシュ優先。Supabase への通信は扱わない
-const CACHE = 'facility3d-v1';
+const CACHE = 'facility3d-v2';
 const SHELL = ['./', 'index.html', 'js/app.js', 'js/building.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => {

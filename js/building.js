@@ -57,12 +57,22 @@ function markerTexture(c){if(markerTex[c])return markerTex[c];let cv=document.cr
  x.beginPath();x.arc(32,32,26,0,7);x.fillStyle='#'+STATUS_HEX[c].toString(16).padStart(6,'0');x.fill();x.lineWidth=6;x.strokeStyle='#ffffff';x.stroke();
  let t=new THREE.CanvasTexture(cv);t.colorSpace=THREE.SRGBColorSpace;return markerTex[c]=t}
 function setStatus(m){statusMap=m||{room:{},common:{}};refreshStatus()}
+// 販売停止の客室（修繕と販売可否の連動）。ステータス色とは別に、黒い「停止」札を部屋の左上に出す
+let saleStops=new Set();const saleMarkers=new Map();let saleTex=null;
+function saleTexture(){if(saleTex)return saleTex;let cv=document.createElement('canvas');cv.width=128;cv.height=64;let x=cv.getContext('2d');
+ x.fillStyle='#0b0f17';x.strokeStyle='#ffffff';x.lineWidth=6;x.beginPath();x.roundRect(4,4,120,56,12);x.fill();x.stroke();
+ x.fillStyle='#ffffff';x.font='bold 34px sans-serif';x.textAlign='center';x.textBaseline='middle';x.fillText('停止',64,34);
+ saleTex=new THREE.CanvasTexture(cv);saleTex.colorSpace=THREE.SRGBColorSpace;return saleTex}
+function setSaleStops(list){saleStops=new Set(list||[]);refreshStatus()}
 function refreshStatus(){
  markers.forEach(s=>{s.parent&&s.parent.remove(s);s.material.dispose()});markers.clear();
  const mk=(c,size)=>{let s=new THREE.Sprite(new THREE.SpriteMaterial({map:markerTexture(c),depthTest:false}));s.scale.set(size,size,size);s.renderOrder=10;return s};
  // 部屋：箱と窓をステータス色にし、バルコニーの手前に目印を出す（バルコニーに隠れて見えにくいため）
  rooms.forEach(r=>{let c=statusMap.room[r.userData.id];r.material.color.setHex(c?STATUS_HEX[c]:ROOM_BASE);r.userData.win.material.color.setHex(c?STATUS_HEX[c]:0x73839b);
   if(!c)return;let s=mk(c,.45);s.position.set(r.position.x,FH*.55,2.25);r.parent.add(s);markers.set('room:'+r.userData.id,s)});
+ saleMarkers.forEach(s=>{s.parent&&s.parent.remove(s);s.material.dispose()});saleMarkers.clear();
+ rooms.forEach(r=>{if(!saleStops.has(r.userData.id))return;let s=new THREE.Sprite(new THREE.SpriteMaterial({map:saleTexture(),depthTest:false}));
+  s.scale.set(.7,.35,1);s.renderOrder=11;s.position.set(r.position.x-BW*.22,FH*.92,2.3);r.parent.add(s);saleMarkers.set(r.userData.id,s)});
  let seen=new Set();
  commons.forEach(m=>{let name=m.userData.area,c=statusMap.common[name];if(!c||seen.has(name))return;seen.add(name);
   let s=mk(c,.7);

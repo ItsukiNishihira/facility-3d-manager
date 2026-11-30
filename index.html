@@ -55,6 +55,13 @@ canvas{display:block;width:100%;height:100%;touch-action:none}
 .frame{width:84px;aspect-ratio:1;object-fit:cover;border-radius:8px;border:4px solid var(--c,#35445d);background:#0d1522;display:block;color:transparent}
 .caseBody{min-width:0;font-size:13px}.caseBody b{display:block;margin:4px 0 2px}.caseBody .muted{line-height:1.5}
 .areaBtns{display:flex;flex-wrap:wrap;gap:6px}
+/* 販売停止（修繕と販売可否の連動） */
+.chip.sale.stop{background:#0b0f17;border-color:#fff;color:#fff}.chip.sale.ok{border-color:var(--green);color:#bfe8c9}
+.saleTag{display:inline-block;background:#0b0f17;border:1px solid #fff;color:#fff;border-radius:4px;font-size:10px;font-weight:700;padding:0 4px;line-height:14px}
+.saleBox{border-left:4px solid var(--green)}.saleBox.stop{border-left-color:#fff;background:#1d2433}
+.saleList{margin:8px 0 0;padding-left:18px;font-size:13px;line-height:1.7}.saleList a{color:#9cc6ff}
+.spotGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:4px 10px}
+.spotBox{display:flex;gap:6px;align-items:center;margin:0;font-size:13px;color:var(--text)}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.row>*{flex:1}
 /* 表 */
 .tableWrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
