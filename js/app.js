@@ -69,7 +69,9 @@ const ROOM_SPOTS = ['部屋全体', 'エアコン', '浴室', 'トイレ', '洗�
 const S = {
   user: null, me: null, stores: [], storeId: null, repairs: [], profiles: [], members: [],
   view: 'model', sel: null,
-  list: { store: '', color: 'open', assignee: '', dateField: 'reported', from: '', to: '', sort: 'priority' },
+  // 販売停止（修繕と販売可否の連動）。データベースの準備（20261130 の SQL）ができていなければ ready=false で機能ごと隠す
+  sale: { ready: false, settings: { stop_spots: [], overdue_days: null }, stops: [] },
+  list: { store: '', color: 'open', assignee: '', dateField: 'reported', from: '', to: '', sort: 'priority', sale: '' },
   cal: { mode: 'month', date: todayStr(), assignee: '', store: '' },
 };
 const isAdmin = () => S.me && S.me.role === 'admin';
@@ -78,6 +80,33 @@ const profileName = id => (S.profiles.find(p => p.id === id) || {}).display_name
 const locLabel = r => r.location_type === 'room' ? `${r.location}号室` : r.location;
 const caseTitle = r => locLabel(r) + (r.spot && r.spot !== '部屋全体' ? `・${r.spot}` : '');
 const storeMembers = sid => S.profiles.filter(p => p.active && S.members.some(m => m.store_id === sid && m.user_id === p.id));
+
+// ───────────── 販売停止（修繕と販売可否の連動） ─────────────
+// 判定はデータベースのビュー room_sale_stops が行う（アプリと外部連携で同じ結果になるように）
+const SALE_RULE = { spot_rule: '箇所ルール', overdue_rule: '修繕遅れルール', manual_case: '案件で「販売停止」を指定', manual_room: '手動停止' };
+const SALE_BLOCK = { auto: '自動（販売停止ルールに従う）', stop: '販売停止にする', ok: '販売は止めない' };
+const saleOn = () => S.sale.ready;
+const stopsOf = (sid, room) => S.sale.stops.filter(x => x.store_id === sid && x.room === room);
+const stoppedRooms = sid => [...new Set(S.sale.stops.filter(x => x.store_id === sid).map(x => x.room))]
+  .sort((a, b) => a.localeCompare(b, 'ja', { numeric: true }));
+const stopsCase = r => S.sale.stops.some(x => x.repair_id === r.id);
+const ruleStops = spot => S.sale.settings.stop_spots.includes(spot);
+const saleChip = on => h('span', { class: 'chip sale ' + (on ? 'stop' : 'ok') }, on ? '販売停止' : '販売可');
+function saleReason(x) {
+  const who = profileName(x.by_user);
+  if (x.source === 'manual') return `手動停止：${x.detail || '理由未入力'}${x.until_date ? `（${fmtD(x.until_date)}まで）` : ''}${who ? `・${who}` : ''}`;
+  return `修繕「${x.detail || '部屋全体'}」・${SALE_RULE[x.rule]}`;
+}
+async function loadSales() {
+  try {
+    const [settings, stops] = await Promise.all([
+      sb.from('sale_settings').select('*').eq('id', 1).maybeSingle().then(must),
+      fetchAll(() => sb.from('room_sale_stops').select('*')),
+    ]);
+    S.sale = { ready: !!settings, settings: settings || { stop_spots: [], overdue_days: null }, stops };
+  } catch (e) { S.sale = { ready: false, settings: { stop_spots: [], overdue_days: null }, stops: [] } }
+  $('legendSale').hidden = !saleOn();
+}
 
 // ───────────── 写真 ─────────────
 const urlCache = new Map();
@@ -129,8 +158,12 @@ async function loadAll() {
     fetchAll(() => sb.from('store_members').select('store_id,user_id')),
   ]);
   Object.assign(S, { stores, repairs, profiles, members });
+  await loadSales();
 }
-async function reloadRepairs() { S.repairs = await fetchAll(() => sb.from('repairs').select('*').order('reported_at', { ascending: false })); renderAll() }
+async function reloadRepairs() {
+  const [repairs] = await Promise.all([fetchAll(() => sb.from('repairs').select('*').order('reported_at', { ascending: false })), loadSales()]);
+  S.repairs = repairs; renderAll();
+}
 
 // ───────────── 認証 ─────────────
 function showGate(which) { $('loginGate').hidden = which !== 'login'; $('pendingGate').hidden = which !== 'pending'; $('app').hidden = which !== 'app' }
@@ -199,8 +232,10 @@ function update3D() {
     .forEach(r => (by[r.location_type + '|' + r.location] ||= []).push(r));
   for (const [k, list] of Object.entries(by)) { const [t, loc] = k.split('|'); map[t][loc] = worst(list) }
   setStatus(map);
+  setSaleStops(saleOn() ? stoppedRooms(S.storeId) : []);
 }
-$('legend').append(...ORDER.map(c => h('span', {}, h('span', { class: 'dot', style: `background:var(--${c})` }), COLORS[c].name)));
+$('legend').append(...ORDER.map(c => h('span', {}, h('span', { class: 'dot', style: `background:var(--${c})` }), COLORS[c].name)),
+  h('span', { id: 'legendSale', hidden: true }, h('span', { class: 'saleTag', text: '停止' }), '販売停止'));
 $('homeBtn').onclick = () => resetView();
 $('explodeBtn').onclick = () => explode();
 $('floorSel').onchange = () => applyFloor();
@@ -242,10 +277,14 @@ function renderPanel() {
   const open = S.repairs.filter(r => r.store_id === st.id && !r.completed_at);
   if (!S.sel) {
     const counts = ORDER.slice(0, 4).map(c => [c, open.filter(r => colorOf(r) === c).length]);
-    const areas = (B.commonAreas || []);
+    const areas = (B.commonAreas || []), stopped = saleOn() ? stoppedRooms(st.id) : [];
     put(p, 
       h('h3', { text: st.name }),
       h('div', { class: 'row', style: 'margin-bottom:10px' }, ...counts.map(([c, n]) => h('div', { class: 'tile', style: `--c:var(--${c});padding:8px` }, h('div', { class: 'muted', text: COLORS[c].name }), h('div', { class: 'n', style: 'font-size:20px', text: n })))),
+      saleOn() ? h('div', { class: 'card saleBox' + (stopped.length ? ' stop' : '') },
+        h('div', { class: 'panelHead' }, h('b', { text: `販売停止中の客室：${stopped.length}室` }), stopped.length ? saleChip(true) : saleChip(false)),
+        stopped.length ? h('div', { class: 'areaBtns', style: 'margin-top:8px' }, ...stopped.map(rm => h('button', { class: 'btn small', text: `${rm}号室`, title: stopsOf(st.id, rm).map(saleReason).join('\n'), onclick: () => onPickLocation('room', rm) })))
+          : h('div', { class: 'muted', style: 'margin-top:4px', text: '修繕による販売停止はありません。' })) : null,
       h('div', { class: 'card muted', text: '3Dモデルの部屋・共用部（屋上・廊下・外壁・駐車場など）をタップすると、その場所の修繕を報告・確認できます。' }),
       areas.length ? h('div', {}, h('label', { text: '共用部から選ぶ' }), h('div', { class: 'areaBtns' }, ...areas.map(a => h('button', { class: 'btn small', text: a, onclick: () => onPickLocation('common', a) })))) : null,
       open.length ? h('div', {}, h('label', { text: `未完了の修繕（${open.length}件）` }), ...open.sort(byPriority).slice(0, 30).map(caseCard)) : null);
@@ -257,6 +296,7 @@ function renderPanel() {
     h('div', { class: 'panelHead' }, h('h3', { text: type === 'room' ? `${loc}号室` : loc }), h('button', { class: 'btn small', text: '閉じる', onclick: closeSel })),
     h('div', { class: 'row', style: 'margin-bottom:10px' }, h('span', { class: 'muted', style: 'flex:0 1 auto' }, type === 'room' ? `${st.name}・タイプ${roomType(loc)}` : `${st.name}・共用部`), w ? h('span', { style: 'flex:0' }, chip(w)) : null,
       type === 'room' && hasInterior(loc) ? h('button', { class: 'btn small', style: 'flex:0', text: '室内3D', onclick: () => enterRoomView(loc) }) : null),
+    type === 'room' && saleOn() ? saleCard(st.id, loc) : null,
     reportForm(st.id, type, loc),
     here.length ? h('div', {}, h('label', { text: `この場所の修繕（${here.length}件）` }), ...here.map(caseCard)) : h('div', { class: 'muted', style: 'margin:10px 0', text: 'この場所の修繕記録はまだありません。' }),
     type === 'room' ? cleaningNote(st.id, loc) : null);
@@ -270,6 +310,9 @@ function reportForm(storeId, type, loc) {
     h('label', { text: '場所' }),
     type === 'room' ? h('select', { name: 'spot' }, ...ROOM_SPOTS.map(s => h('option', { value: s, text: s }))) : h('input', { name: 'spot', placeholder: '例：北側の手すり（任意）' }),
     h('label', { text: '内容' }), h('textarea', { name: 'note', placeholder: '例：エアコンから水漏れ' }),
+    type === 'room' && saleOn() ? h('div', {}, h('label', { text: '販売への影響' }),
+      h('select', { name: 'sale' }, ...Object.entries(SALE_BLOCK).map(([v, t]) => h('option', { value: v, text: t }))),
+      h('div', { class: 'muted saleHint', style: 'margin-top:4px' })) : null,
     h('label', { text: '写真（必須）' }), h('input', { name: 'photo', type: 'file', accept: 'image/*', required: true }),
     h('button', { class: 'btn primary', type: 'submit', style: 'width:100%;margin-top:12px', text: '写真を登録して報告する' }),
     h('div', { class: 'muted', style: 'margin-top:6px', text: '写真を登録した日が修繕依頼日になります。店舗のLINEグループに通知されます。' }));
@@ -278,11 +321,45 @@ function reportForm(storeId, type, loc) {
     const file = f.photo.files[0]; if (!file) return;
     busy(f.querySelector('[type=submit]'), async () => {
       const id = crypto.randomUUID(), path = await uploadPhoto(storeId, id, 'before', file);
-      must(await sb.from('repairs').insert({ id, store_id: storeId, location_type: type, location: loc, spot: f.spot.value.trim(), note: f.note.value.trim(), report_photo_path: path }));
+      must(await sb.from('repairs').insert({ id, store_id: storeId, location_type: type, location: loc, spot: f.spot.value.trim(), note: f.note.value.trim(), report_photo_path: path, ...(f.sale ? { sale_block: f.sale.value } : {}) }));
       notifyLine(id, 'reported'); toast('報告しました'); await reloadRepairs();
     });
   };
+  // 選んだ箇所と「販売への影響」から、報告後に販売停止になるかを先に見せる
+  const hint = () => {
+    const el = f.querySelector('.saleHint'); if (!el) return;
+    const v = f.sale.value, stop = v === 'stop' || (v === 'auto' && ruleStops(f.spot.value));
+    put(el, saleChip(stop), ' ', v === 'auto' ? (stop ? `「${f.spot.value}」は販売停止ルールの対象です。完了報告で自動的に販売再開します。` : `「${f.spot.value}」はルールの対象外です${S.sale.settings.overdue_days != null ? `（予定日から${S.sale.settings.overdue_days}日過ぎると停止）` : ''}。`)
+      : stop ? '完了報告で自動的に販売再開します。' : 'この修繕では販売を止めません。');
+  };
+  if (f.sale) { f.sale.onchange = hint; f.spot.onchange = hint; hint() }
   return f;
+}
+
+// 客室の販売可否（理由の一覧・手動停止）
+function saleCard(sid, room) {
+  const list = stopsOf(sid, room), manual = list.find(x => x.source === 'manual'), stop = list.length > 0;
+  const f = h('form', { class: 'saleForm' },
+    h('div', { class: 'row' }, h('input', { name: 'reason', placeholder: '理由（例：排水の臭い・内装工事）', required: true }),
+      h('input', { name: 'until', type: 'date', title: 'この日まで停止（空欄なら解除するまで）', style: 'flex:0 0 150px' })),
+    h('button', { class: 'btn small', type: 'submit', style: 'margin-top:8px', text: '修繕以外の理由で販売停止にする' }));
+  f.onsubmit = e => {
+    e.preventDefault();
+    busy(f.querySelector('[type=submit]'), async () => {
+      must(await sb.from('room_sale_blocks').upsert({ store_id: sid, room, reason: f.reason.value.trim(), until_date: f.until.value || null }));
+      toast(`${room}号室を販売停止にしました`); await reloadRepairs();
+    });
+  };
+  return h('div', { class: 'card saleBox' + (stop ? ' stop' : '') },
+    h('div', { class: 'panelHead' }, h('b', { text: '販売可否' }), saleChip(stop)),
+    stop ? h('ul', { class: 'saleList' }, ...list.map(x => h('li', {},
+      x.repair_id ? h('a', { href: '#', text: saleReason(x), onclick: e => { e.preventDefault(); openCase(x.repair_id) } }) : saleReason(x),
+      x.source === 'manual' ? h('button', { class: 'btn small', style: 'margin-left:8px', text: '解除', onclick: e => busy(e.target, async () => {
+        must(await sb.from('room_sale_blocks').delete().eq('store_id', sid).eq('room', room)); toast(`${room}号室の手動停止を解除しました`); await reloadRepairs();
+      }) }) : null)))
+      : h('div', { class: 'muted', style: 'margin-top:4px', text: '販売できます。修繕の報告内容と販売停止ルールにより自動で切り替わります。' }),
+    stop && list.some(x => x.repair_id) ? h('div', { class: 'muted', style: 'margin-top:6px', text: '修繕による停止は、完了報告で自動的に解除されます。' }) : null,
+    manual ? null : h('details', { style: 'margin-top:8px' }, h('summary', { class: 'muted', text: '修繕以外の理由で止める' }), f));
 }
 
 // 既存の「重点清掃箇所」メモ（残すかは未決事項）
@@ -299,13 +376,15 @@ function openCase(id) {
   const c = colorOf(r), st = store(r.store_id), body = $('dlgBody');
   const fig = (path, cap) => h('figure', {}, r.photos_purged_at ? h('div', { class: 'noPhoto', text: '保管期間（1年）を過ぎたため削除済み' }) : path ? photoImg(path, c, ' ') : h('div', { class: 'noPhoto', text: '完了写真はまだありません' }), h('figcaption', { text: cap }));
   const rows = [['店舗', st?.name || r.store_id], ['場所', caseTitle(r)], ['内容', r.note || '—'], ['修繕依頼日', fmtTs(r.reported_at) + (profileName(r.reported_by) ? `（${profileName(r.reported_by)}）` : '')],
-    ['対応予定日', fmtD(r.scheduled_date)], ['担当者', r.assignee_name || '未定'], ['対応完了日', r.completed_at ? fmtTs(r.completed_at) + (profileName(r.completed_by) ? `（${profileName(r.completed_by)}）` : '') : '—'], ['費用', yen(r.cost)]];
+    ['対応予定日', fmtD(r.scheduled_date)], ['担当者', r.assignee_name || '未定'], ['対応完了日', r.completed_at ? fmtTs(r.completed_at) + (profileName(r.completed_by) ? `（${profileName(r.completed_by)}）` : '') : '—'], ['費用', yen(r.cost)],
+    ...(saleOn() && r.location_type === 'room' ? [['販売への影響', `${SALE_BLOCK[r.sale_block || 'auto']} → 現在：${r.completed_at ? '影響なし（完了）' : stopsCase(r) ? '販売停止中' : '販売可'}`]] : [])];
   put(body, 
     h('div', { class: 'panelHead' }, h('h2', { text: caseTitle(r), style: 'margin:0' }), h('button', { class: 'btn small', text: '閉じる', onclick: () => $('dlg').close() })),
     h('div', { style: 'margin:8px 0 12px' }, chip(c, statusText(r))),
     h('div', { class: 'photos' }, fig(r.report_photo_path, '報告時の写真'), fig(r.completion_photo_path, '完了時の写真')),
     h('dl', { class: 'info' }, ...rows.flatMap(([k, v]) => [h('dt', { text: k }), h('dd', { text: v, style: 'white-space:pre-wrap' })])),
     !r.completed_at && isAdmin() ? scheduleForm(r) : null,
+    !r.completed_at && isAdmin() && saleOn() && r.location_type === 'room' ? saleBlockForm(r) : null,
     !r.completed_at ? completeForm(r) : null,
     isAdmin() ? adminCaseActions(r) : null);
   fillImages(body);
@@ -323,6 +402,16 @@ function scheduleForm(r) {
     h('div', { class: 'row', style: 'margin-top:12px' }, h('button', { class: 'btn primary', type: 'submit', text: '予定を保存' }),
       r.scheduled_date ? h('button', { class: 'btn', type: 'button', text: '予定を外す', onclick: e => busy(e.target, () => saveRepair(r.id, { scheduled_date: null, assignee_id: null, assignee_name: '' })) }) : null));
   f.onsubmit = e => { e.preventDefault(); busy(f.querySelector('[type=submit]'), () => saveRepair(r.id, { scheduled_date: f.date.value, assignee_id: f.who.value || null, ...(f.who.value ? {} : { assignee_name: '' }) })) };
+  return f;
+}
+function saleBlockForm(r) {
+  const sel = h('select', { name: 'sale' }, ...Object.entries(SALE_BLOCK).map(([v, t]) => h('option', { value: v, text: t })));
+  sel.value = r.sale_block || 'auto';
+  const f = h('form', { class: 'card' }, h('b', { text: '販売への影響（本社）' }),
+    h('div', { class: 'muted', style: 'margin:4px 0 6px', text: `自動の場合：「${r.spot || '部屋全体'}」は${ruleStops(r.spot) ? '箇所ルールの対象（販売停止）' : '箇所ルールの対象外'}です。` }),
+    h('div', { class: 'row' }, sel, h('button', { class: 'btn primary', type: 'submit', style: 'flex:0', text: '保存' })),
+    r.sale_block_at ? h('div', { class: 'muted', style: 'margin-top:6px', text: `最終変更 ${fmtTs(r.sale_block_at)}${profileName(r.sale_block_by) ? `（${profileName(r.sale_block_by)}）` : ''}` }) : null);
+  f.onsubmit = e => { e.preventDefault(); busy(f.querySelector('[type=submit]'), async () => { await saveRepair(r.id, { sale_block: sel.value }); toast('販売への影響を変更しました') }) };
   return f;
 }
 function completeForm(r) {
@@ -359,19 +448,21 @@ function renderDashboard() {
   const rows = S.stores.map(s => {
     const list = S.repairs.filter(r => r.store_id === s.id && (!r.completed_at || isRecentDone(r)));
     const n = Object.fromEntries(ORDER.map(c => [c, list.filter(r => colorOf(r) === c).length]));
-    return { s, n };
+    return { s, n, stop: saleOn() ? stoppedRooms(s.id).length : 0 };
   }).sort((a, b) => b.n.red - a.n.red || b.n.yellow - a.n.yellow || b.n.blue - a.n.blue || a.s.sort - b.s.sort);
   const total = Object.fromEntries(ORDER.map(c => [c, rows.reduce((t, x) => t + x.n[c], 0)]));
-  const late = rows.filter(x => x.n.red).length;
+  const late = rows.filter(x => x.n.red).length, stopTotal = rows.reduce((t, x) => t + x.stop, 0);
   put(pg, 
     h('h2', { text: 'ダッシュボード' }),
     h('div', { class: 'tiles' }, ...ORDER.map(c => h('div', { class: 'tile', style: `--c:var(--${c})` }, h('div', { class: 'muted', text: c === 'green' ? '完了（30日以内）' : COLORS[c].label }), h('div', { class: 'n', text: total[c] }))),
-      h('div', { class: 'tile', style: '--c:var(--red)' }, h('div', { class: 'muted', text: '修繕遅れのある店舗' }), h('div', { class: 'n', text: `${late} / ${S.stores.length}` }))),
+      h('div', { class: 'tile', style: '--c:var(--red)' }, h('div', { class: 'muted', text: '修繕遅れのある店舗' }), h('div', { class: 'n', text: `${late} / ${S.stores.length}` })),
+      saleOn() ? h('div', { class: 'tile', style: '--c:#0b0f17;border-left-color:#fff' }, h('div', { class: 'muted', text: '販売停止中の客室（全店）' }), h('div', { class: 'n', text: `${stopTotal}室` })) : null),
     h('div', { class: 'tableWrap' }, h('table', {},
-      h('thead', {}, h('tr', {}, h('th', { text: '店舗' }), h('th', { text: 'エリア' }), ...ORDER.map(c => h('th', { class: 'num' }, chip(c, c === 'green' ? '緑(30日)' : COLORS[c].name))), h('th', {}))),
-      h('tbody', {}, ...rows.map(({ s, n }) => h('tr', { class: 'click', onclick: () => { selectStore(s.id); setView('model') } },
+      h('thead', {}, h('tr', {}, h('th', { text: '店舗' }), h('th', { text: 'エリア' }), ...ORDER.map(c => h('th', { class: 'num' }, chip(c, c === 'green' ? '緑(30日)' : COLORS[c].name))), saleOn() ? h('th', { class: 'num', text: '販売停止' }) : null, h('th', {}))),
+      h('tbody', {}, ...rows.map(({ s, n, stop }) => h('tr', { class: 'click', onclick: () => { selectStore(s.id); setView('model') } },
         h('td', {}, h('b', { text: s.name })), h('td', { class: 'muted', text: s.area }),
         ...ORDER.map(c => h('td', { class: 'num' }, h('span', { class: 'cnt ' + (n[c] ? 'on' : 'off'), style: `--c:var(--${c})`, text: n[c] }))),
+        saleOn() ? h('td', { class: 'num' }, h('span', { class: 'cnt ' + (stop ? 'on' : 'off'), style: '--c:#9fb0c8', text: stop ? `${stop}室` : 0 })) : null,
         h('td', {}, h('button', { class: 'btn small', text: '一覧', onclick: e => { e.stopPropagation(); Object.assign(S.list, { store: s.id, color: 'open' }); setView('list') } }))))))),
     S.stores.length ? null : h('div', { class: 'card muted', style: 'margin-top:10px', text: '店舗が登録されていません。管理画面から追加してください。' }));
 }
@@ -386,7 +477,8 @@ function renderList() {
   let list = S.repairs.filter(r => (!F.store || r.store_id === F.store)
     && (F.color === '' || (F.color === 'open' ? !r.completed_at : colorOf(r) === F.color))
     && (!F.assignee || (F.assignee === '-' ? !r.assignee_id : r.assignee_id === F.assignee))
-    && (!F.from || (dateOfField(r) && dateOfField(r) >= F.from)) && (!F.to || (dateOfField(r) && dateOfField(r) <= F.to)));
+    && (!F.from || (dateOfField(r) && dateOfField(r) >= F.from)) && (!F.to || (dateOfField(r) && dateOfField(r) <= F.to))
+    && (!F.sale || !saleOn() || stopsCase(r)));
   const sorters = {
     priority: byPriority,
     reportedDesc: (a, b) => (b.reported_at > a.reported_at ? 1 : -1),
@@ -405,14 +497,16 @@ function renderList() {
       h('div', {}, h('label', { text: '担当者' }), sel('assignee', [['', 'すべて'], ['-', '未定'], ...people.map(p => [p.id, p.display_name])])),
       h('div', {}, h('label', { text: '期間の基準' }), sel('dateField', [['reported', '修繕依頼日'], ['scheduled', '対応予定日'], ['completed', '対応完了日']])),
       h('div', {}, h('label', { text: 'から' }), inp('from', 'date')), h('div', {}, h('label', { text: 'まで' }), inp('to', 'date')),
+      saleOn() ? h('div', {}, h('label', { text: '販売' }), sel('sale', [['', 'すべて'], ['stop', '販売停止の原因になっている案件']])) : null,
       h('div', {}, h('label', { text: '並び順' }), sel('sort', [['priority', '対応が必要な順'], ['reportedDesc', '依頼日が新しい順'], ['reportedAsc', '依頼日が古い順'], ['scheduled', '予定日が近い順'], ['store', '店舗順'], ['cost', '費用が高い順']]))),
     h('div', { class: 'muted', style: 'margin-bottom:8px', text: `${list.length}件${totalCost ? `　費用合計 ${yen(totalCost)}` : ''}` }),
     h('div', { class: 'tableWrap' }, h('table', {},
-      h('thead', {}, h('tr', {}, ...['状態', '店舗', '場所', '内容', '依頼日', '予定日', '担当者', '完了日', '費用'].map((t, i) => h('th', { class: i === 8 ? 'num' : '', text: t })))),
+      h('thead', {}, h('tr', {}, ...['状態', '店舗', '場所', '内容', '依頼日', '予定日', '担当者', '完了日', '費用'].map((t, i) => h('th', { class: i === 8 ? 'num' : '', text: t })), saleOn() ? h('th', { text: '販売' }) : null)),
       h('tbody', {}, ...list.slice(0, 500).map(r => h('tr', { class: 'click', onclick: () => openCase(r.id) },
         h('td', {}, chip(colorOf(r), statusText(r))), h('td', { text: store(r.store_id)?.name || r.store_id }), h('td', { text: caseTitle(r) }),
         h('td', { text: r.note.length > 30 ? r.note.slice(0, 30) + '…' : r.note }), h('td', { text: fmtTs(r.reported_at) }), h('td', { text: fmtD(r.scheduled_date) }),
-        h('td', { text: r.assignee_name || '—' }), h('td', { text: fmtTs(r.completed_at) }), h('td', { class: 'num', text: yen(r.cost) })))))),
+        h('td', { text: r.assignee_name || '—' }), h('td', { text: fmtTs(r.completed_at) }), h('td', { class: 'num', text: yen(r.cost) }),
+        saleOn() ? h('td', {}, stopsCase(r) ? saleChip(true) : h('span', { class: 'muted', text: '—' })) : null))))),
     list.length > 500 ? h('div', { class: 'muted', style: 'margin-top:8px', text: '先頭500件を表示しています。絞り込んでください。' }) : null);
 }
 
@@ -488,7 +582,31 @@ function renderAdmin() {
         h('td', {}, h('input', { type: 'number', value: s.sort, style: 'width:70px', onchange: e => updateStore(s.id, { sort: +e.target.value || 0 }) })),
         h('td', {}, h('input', { value: s.line_group_id || '', placeholder: '未設定', style: 'min-width:140px', onchange: e => updateStore(s.id, { line_group_id: e.target.value.trim() || null }) })),
         h('td', {}, h('button', { class: 'btn small', text: buildingSummary(s.building), onclick: () => editBuilding(s) }))))))),
-    addStoreForm());
+    addStoreForm(),
+    saleOn() ? saleRulesForm() : h('div', { class: 'card muted', style: 'margin-top:24px', text: '販売停止ルールを使うには、supabase/migrations/20261130000000_sales_block.sql を実行してください。' }));
+}
+// 販売停止ルール（全店共通）。ここを変えると、未完了の修繕すべてに即時に反映される
+function saleRulesForm() {
+  const st = S.sale.settings, on = new Set(st.stop_spots);
+  const boxes = ROOM_SPOTS.map(sp => h('label', { class: 'spotBox' }, h('input', { type: 'checkbox', value: sp, checked: on.has(sp) }), sp));
+  const days = h('input', { type: 'number', min: '0', max: '365', step: '1', value: st.overdue_days ?? '', placeholder: '使わない', style: 'width:110px' });
+  const f = h('form', { class: 'card', style: 'margin-top:24px' },
+    h('h3', { text: '販売停止ルール（修繕と販売可否の連動・全店共通）' }),
+    h('div', { class: 'muted', text: '未完了の修繕がある客室を、次のルールで自動的に販売停止にします。完了報告で自動的に販売再開します。案件ごとに「販売停止にする／販売は止めない」を指定した場合は、そちらが優先されます。' }),
+    h('label', { text: '1. この箇所の修繕は、報告した時点で販売停止にする' }), h('div', { class: 'spotGrid' }, ...boxes),
+    h('label', { text: '2. 対応予定日からこの日数を過ぎても未完了なら、箇所に関係なく販売停止にする（空欄なら使わない。7 = 赤の修繕遅れと同じ）' }), days,
+    h('div', { class: 'row', style: 'margin-top:12px' }, h('button', { class: 'btn primary', type: 'submit', style: 'flex:0', text: 'ルールを保存' }),
+      h('span', { class: 'muted', text: st.updated_by ? `最終変更 ${fmtTs(st.updated_at)}（${profileName(st.updated_by) || '—'}）` : '' })));
+  f.onsubmit = e => {
+    e.preventDefault();
+    const stop_spots = boxes.map(b => b.querySelector('input')).filter(i => i.checked).map(i => i.value);
+    const v = days.value.trim(), overdue_days = v === '' ? null : Math.max(0, Math.min(365, Math.round(+v)));
+    busy(f.querySelector('[type=submit]'), async () => {
+      must(await sb.from('sale_settings').update({ stop_spots, overdue_days }).eq('id', 1));
+      await reloadRepairs(); toast(`ルールを保存しました（販売停止中：全店で${S.sale.stops.length ? new Set(S.sale.stops.map(x => x.store_id + x.room)).size : 0}室）`);
+    });
+  };
+  return f;
 }
 function buildingSummary(b) { const x = { ...DEFAULT_BUILDING, ...(b || {}) }; return `${x.floors}階建て×${x.roomsPerFloor}室` }
 async function updateProfile(id, patch) {
